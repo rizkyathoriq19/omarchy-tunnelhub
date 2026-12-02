@@ -16,6 +16,9 @@ Panel {
   property int profileIndex: 0
   property bool cursorActive: false
   property bool gpAddOpen: false
+  property string gpEditPortal: ""
+  property string gpSelectedGateway: ""
+  property bool gpCustomGateway: false
 
   readonly property color foreground:
     bar ? bar.foreground : Color.foreground
@@ -55,6 +58,7 @@ Panel {
     permissionField.text = ""
     gpPortalField.text = ""
     root.gpAddOpen = false
+    root.gpEditPortal = ""
     vpn.lastError = ""
     vpn.cancelAuth()
   }
@@ -201,6 +205,91 @@ Panel {
     } else vpn.toggleProfile(profile.uuid)
   }
 
+  function gpGatewayOptions(portal) {
+    var items = [{ value: "", label: "Auto (portal default)" }]
+    var known = vpn.gpGatewaysFor(portal)
+    for (var i = 0; i < known.length; i++) {
+      var gw = known[i]
+      if (!gw || typeof gw.name !== "string" || gw.name === "") continue
+      var label = gw.address && gw.address !== gw.name ? gw.name + " (" + gw.address + ")" : gw.name
+      items.push({ value: gw.name, label: label })
+    }
+    items.push({ value: "__custom__", label: "Custom gateway…" })
+    return items
+  }
+
+  function gpHasKnownGateway(portal, value) {
+    if (!value) return true
+    var known = vpn.gpGatewaysFor(portal)
+    for (var i = 0; i < known.length; i++) {
+      if (known[i] && known[i].name === value) return true
+    }
+    return false
+  }
+
+  function openGpOptions(portal) {
+    if (portal === "")
+      return
+
+    var options = vpn.gpOptionsFor(portal)
+    var known = gpHasKnownGateway(portal, options.gateway)
+
+    root.gpAddOpen = false
+    root.gpEditPortal = portal
+    root.gpCustomGateway = options.gateway !== "" && !known
+    root.gpSelectedGateway = root.gpCustomGateway ? "__custom__" : options.gateway
+    gpGatewayField.text = options.gateway
+    gpDpdField.text = options.forceDpd > 0 ? String(options.forceDpd) : ""
+    gpHipToggle.checked = options.hip
+    gpNoDtlsToggle.checked = options.noDtls
+
+    panelFlick.contentY = 0
+    Qt.callLater(function() {
+      if (root.gpCustomGateway) gpGatewayField.forceActiveFocus()
+    })
+  }
+
+  function closeGpOptions() {
+    if (root.gpEditPortal === "")
+      return
+
+    gpGatewayDropdown.close()
+    root.gpEditPortal = ""
+    root.gpSelectedGateway = ""
+    root.gpCustomGateway = false
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
+
+  // Returns 0 for blank/off, -1 for input the backend would reject.
+  function gpDpdValue() {
+    var raw = gpDpdField.text.trim()
+
+    if (raw === "")
+      return 0
+
+    if (!/^[0-9]+$/.test(raw))
+      return -1
+
+    var value = parseInt(raw, 10)
+
+    if (value === 0)
+      return 0
+
+    return value >= 10 && value <= 3600 ? value : -1
+  }
+
+  function submitGpOptions() {
+    var dpd = gpDpdValue()
+    var portal = root.gpEditPortal
+
+    if (portal === "" || dpd < 0)
+      return
+
+    var gateway = root.gpCustomGateway ? gpGatewayField.text.trim() : root.gpSelectedGateway
+    vpn.setGpOptions(portal, gateway, gpHipToggle.checked, gpNoDtlsToggle.checked, dpd)
+    root.closeGpOptions()
+  }
+
   IpcHandler {
     target: root.ipcTarget
 
@@ -288,7 +377,7 @@ Panel {
     bar: root.bar
     open: root.opened
 
-    focusTarget: vpn.authRequest ? permissionField : (root.gpAddOpen ? gpPortalField : keyCatcher)
+    focusTarget: vpn.authRequest ? permissionField : (root.gpAddOpen ? gpPortalField : (root.gpEditPortal !== "" ? gpGatewayField : keyCatcher))
 
     contentWidth:
       panel.fittedContentWidth(Style.space(380))
@@ -301,7 +390,7 @@ Panel {
 
     PanelKeyCatcher {
       id: keyCatcher
-      blocked: vpn.authRequest !== "" || root.gpAddOpen
+      blocked: vpn.authRequest !== "" || root.gpAddOpen || root.gpEditPortal !== ""
 
       anchors.fill: parent
 
@@ -338,6 +427,7 @@ Panel {
 
         else if (t === "g" || t === "G") {
           root.gpAddOpen = true
+          root.gpEditPortal = ""
           panelFlick.contentY = 0
           Qt.callLater(function() { gpPortalField.forceActiveFocus() })
         }
@@ -572,6 +662,204 @@ Panel {
                     root.gpAddOpen = false
                     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
                   }
+                }
+              }
+            }
+          }
+
+          Rectangle {
+            id: gpOptionsCard
+            width: parent.width
+            implicitHeight: gpOptionsColumn.implicitHeight + Style.space(24)
+            visible: root.gpEditPortal !== "" && vpn.authRequest === ""
+            radius: Style.space(6)
+            color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.12)
+            border.width: 1
+            border.color: root.accent
+
+            Column {
+              id: gpOptionsColumn
+              anchors {
+                left: parent.left
+                right: parent.right
+                top: parent.top
+                margins: Style.space(12)
+              }
+              spacing: Style.space(8)
+
+              Text {
+                width: parent.width
+                text: "GlobalProtect options · " + root.gpEditPortal
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.bold: true
+                elide: Text.ElideRight
+              }
+              Text {
+                width: parent.width
+                text: (vpn.gp.portal === root.gpEditPortal && (vpn.gp.connected || vpn.gp.running))
+                  ? "This portal is connected. Changes are saved now and apply on the next connection."
+                  : "Saved per portal and applied on the next connection. Leave the gateway empty to use the portal default."
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+              Row {
+                width: parent.width
+                spacing: Style.space(8)
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Math.max(0, parent.width - gpDetectButton.width - parent.spacing)
+                  text: "Gateway / zone"
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                }
+                Button {
+                  id: gpDetectButton
+                  focusable: true
+                  Accessible.role: Accessible.Button
+                  Accessible.name: "Detect GlobalProtect zones for " + root.gpEditPortal
+                  Accessible.onPressAction: clicked()
+                  text: vpn.pendingAction === "discover-gp-gateways" ? "Detecting…" : "Detect zones"
+                  enabled: !vpn.importing && !vpn.actionRunning && !vpn.gp.connected && !vpn.gp.running && !vpn.gp.stopping
+                  onClicked: vpn.discoverGpGateways(root.gpEditPortal)
+                  Keys.onEscapePressed: root.closeGpOptions()
+                  HoverHandler { id: gpDetectHover }
+                  ToolTip.visible: gpDetectHover.hovered
+                  ToolTip.text: (vpn.gp.connected || vpn.gp.running)
+                    ? "Disconnect GlobalProtect first to detect all zones from the portal"
+                    : "Sign in to fetch the portal's available zones into the dropdown"
+                }
+              }
+              NativeUi.Dropdown {
+                id: gpGatewayDropdown
+                width: parent.width
+                showLabel: false
+                value: root.gpSelectedGateway
+                options: root.gpGatewayOptions(root.gpEditPortal)
+                foreground: root.foreground
+                accent: root.accent
+                fontFamily: root.fontFamily
+                onChanged: function(val) {
+                  root.gpSelectedGateway = val
+                  root.gpCustomGateway = (val === "__custom__")
+                  if (root.gpCustomGateway) {
+                    Qt.callLater(function() { gpGatewayField.forceActiveFocus() })
+                  } else {
+                    gpGatewayField.text = val
+                  }
+                }
+              }
+              NativeUi.TextField {
+                id: gpGatewayField
+                width: parent.width
+                visible: root.gpCustomGateway
+                maximumLength: 128
+                placeholderText: "Zone name or gateway host (e.g. Indonesia)"
+                foreground: root.foreground
+                accent: root.accent
+                Accessible.name: "Custom GlobalProtect gateway or zone for " + root.gpEditPortal
+                onAccepted: gpDpdField.forceActiveFocus()
+                Keys.onReturnPressed: function(event) { event.accepted = true; gpDpdField.forceActiveFocus() }
+                Keys.onEnterPressed: function(event) { event.accepted = true; gpDpdField.forceActiveFocus() }
+                Keys.onEscapePressed: root.closeGpOptions()
+              }
+              Row {
+                spacing: Style.space(8)
+                ToggleSwitch {
+                  id: gpHipToggle
+                  anchors.verticalCenter: parent.verticalCenter
+                  foreground: root.foreground
+                  accent: root.accent
+                  Accessible.role: Accessible.CheckBox
+                  Accessible.name: "Send HIP report (--hip)"
+                  Accessible.checked: checked
+                  Accessible.onToggleAction: toggled()
+                  onToggled: checked = !checked
+                }
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "HIP report (--hip)"
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                }
+              }
+              Row {
+                spacing: Style.space(8)
+                ToggleSwitch {
+                  id: gpNoDtlsToggle
+                  anchors.verticalCenter: parent.verticalCenter
+                  foreground: root.foreground
+                  accent: root.accent
+                  Accessible.role: Accessible.CheckBox
+                  Accessible.name: "Disable DTLS/ESP (--no-dtls)"
+                  Accessible.checked: checked
+                  Accessible.onToggleAction: toggled()
+                  onToggled: checked = !checked
+                }
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "Disable DTLS/ESP (--no-dtls)"
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                }
+              }
+              Text {
+                width: parent.width
+                text: "Force DPD (sec)"
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+              NativeUi.TextField {
+                id: gpDpdField
+                width: parent.width
+                maximumLength: 4
+                placeholderText: "Default (0 = off, 10–3600)"
+                foreground: root.foreground
+                accent: root.accent
+                inputMethodHints: Qt.ImhDigitsOnly
+                Accessible.name: "Force DPD interval in seconds for " + root.gpEditPortal
+                onAccepted: root.submitGpOptions()
+                Keys.onReturnPressed: function(event) { event.accepted = true; root.submitGpOptions() }
+                Keys.onEnterPressed: function(event) { event.accepted = true; root.submitGpOptions() }
+                Keys.onEscapePressed: root.closeGpOptions()
+              }
+              Text {
+                width: parent.width
+                visible: root.gpDpdValue() < 0
+                text: "Enter 0 to turn DPD off, or 10–3600 seconds."
+                color: root.urgent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+              Row {
+                spacing: Style.space(8)
+                Button {
+                  focusable: true
+                  Accessible.role: Accessible.Button
+                  Accessible.name: "Save GlobalProtect options for " + root.gpEditPortal
+                  Accessible.onPressAction: clicked()
+                  text: "Save"
+                  enabled: root.gpDpdValue() >= 0 && !vpn.importing && !vpn.actionRunning
+                  onClicked: root.submitGpOptions()
+                  Keys.onEscapePressed: root.closeGpOptions()
+                }
+                Button {
+                  focusable: true
+                  Accessible.role: Accessible.Button
+                  Accessible.name: "Cancel editing GlobalProtect options"
+                  Accessible.onPressAction: clicked()
+                  text: "Cancel"
+                  onClicked: root.closeGpOptions()
+                  Keys.onEscapePressed: root.closeGpOptions()
                 }
               }
             }
@@ -1223,7 +1511,7 @@ Panel {
                       font.pixelSize: Style.font.body
                     }
                     Column {
-                      width: Math.max(0, parent.width - gpIndicator.width - gpBadge.width - gpSwitch.width - gpDelete.width - parent.spacing * 4)
+                      width: Math.max(0, parent.width - gpIndicator.width - gpBadge.width - gpOptionsButton.width - gpSwitch.width - gpDelete.width - parent.spacing * 5)
                       spacing: Style.space(1)
                       Text {
                         width: parent.width
@@ -1236,7 +1524,7 @@ Panel {
                       Text {
                         width: parent.width
                         elide: Text.ElideRight
-                        text: vpn.gpRowStatus(modelData)
+                        text: vpn.gpRowSubtitle(modelData)
                         color: root.dim
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
@@ -1247,6 +1535,21 @@ Panel {
                       anchors.verticalCenter: parent.verticalCenter
                       kind: "GP"
                       connected: vpn.gp.connected && vpn.gp.portal === modelData
+                    }
+                    Button {
+                      id: gpOptionsButton
+                      anchors.verticalCenter: parent.verticalCenter
+                      focusable: true
+                      text: "Opts"
+                      enabled: !vpn.authRequest && !root.gpAddOpen
+                      Accessible.role: Accessible.Button
+                      Accessible.name: "GlobalProtect connection options for " + modelData
+                      Accessible.onPressAction: clicked()
+                      tooltipText: "Gateway/zone, HIP, DTLS and DPD for this portal; applied on the next connect"
+                      onClicked: {
+                        if (root.gpEditPortal === modelData) root.closeGpOptions()
+                        else root.openGpOptions(modelData)
+                      }
                     }
                     ToggleSwitch {
                       id: gpSwitch
@@ -1278,7 +1581,7 @@ Panel {
                   }
                   HoverHandler { id: gpHover }
                   ToolTip.visible: gpHover.hovered
-                  ToolTip.text: modelData + " (GlobalProtect) · " + (vpn.gpRowStatus(modelData))
+                  ToolTip.text: modelData + " (GlobalProtect) · " + (vpn.gpRowSubtitle(modelData))
                 }
               }
             }
@@ -1308,6 +1611,7 @@ Panel {
               Accessible.name: "Add GlobalProtect VPN profile"
               onClicked: {
                 root.gpAddOpen = true
+                root.gpEditPortal = ""
                 panelFlick.contentY = 0
                 Qt.callLater(function() { gpPortalField.forceActiveFocus() })
               }

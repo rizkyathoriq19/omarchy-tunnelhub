@@ -108,6 +108,8 @@ Item {
   property var azureProfiles: []
   property var fortiProfiles: []
   property var gpProfiles: []
+  property var gpOptions: ({})
+  property var gpGateways: ({})
   property string fortiSwitchTarget: ""
   property string nmSwitchTarget: ""
   property string azureSwitchTarget: ""
@@ -148,6 +150,45 @@ Item {
     if (gp.portal === portal) return gp.state || "disconnected"
     if (gp.state === "unknown") return "unknown"
     return "disconnected"
+  }
+  function gpOptionsFor(portal) {
+    var saved = gpOptions ? gpOptions[portal] : undefined
+    if (!saved || typeof saved !== "object")
+      return {gateway: "", hip: false, noDtls: false, forceDpd: 0}
+    var dpd = parseInt(String(saved.forceDpd), 10)
+    return {
+      gateway: typeof saved.gateway === "string" ? saved.gateway : "",
+      hip: saved.hip === true,
+      noDtls: saved.noDtls === true,
+      forceDpd: isFinite(dpd) && dpd > 0 ? dpd : 0
+    }
+  }
+  function gpRowSubtitle(portal) {
+    var options = gpOptionsFor(portal)
+    var parts = [gpRowStatus(portal), options.gateway !== "" ? options.gateway : "auto"]
+    if (options.hip) parts.push("HIP")
+    if (options.noDtls) parts.push("no-DTLS")
+    if (options.forceDpd > 0) parts.push("DPD " + options.forceDpd + "s")
+    return parts.join(" · ")
+  }
+  function gpGatewaysFor(portal) {
+    var list = gpGateways ? gpGateways[portal] : undefined
+    return Array.isArray(list) ? list : []
+  }
+  function discoverGpGateways(portal) {
+    if (!portal) return
+    profileAction("discover-gp-gateways", portal)
+  }
+  function setGpOptions(portal, gateway, hip, noDtls, forceDpd) {
+    var dpd = parseInt(String(forceDpd), 10)
+    if (!isFinite(dpd) || dpd < 10) dpd = 0
+    if (dpd > 3600) dpd = 3600
+    profileAction("set-gp-options", portal, undefined, [
+      String(gateway || "").trim(),
+      hip ? "1" : "0",
+      noDtls ? "1" : "0",
+      String(dpd)
+    ])
   }
   function fortiRowStatus(name) {
     if (forti.attempt && forti.attempt.profile === name && forti.attempt.phase === "disconnecting") return "disconnecting"
@@ -464,15 +505,21 @@ Item {
   function profileAction(action, path, input, extra) {
     if (importProcess.running || actionRunning) return
     if (action === "launch" && (!azureOperationKnown || azureOperation.running || azureOperation.stopping || azure.state !== "disconnected")) return
-    if (action === "launch" || action === "disconnect" || action === "connect-forti" || action === "connect-forti-pass" || action === "disconnect-forti" || action === "launch-gp" || action === "disconnect-gp") {
+    if (action === "launch" || action === "disconnect" || action === "connect-forti" || action === "connect-forti-pass" || action === "disconnect-forti" || action === "launch-gp" || action === "disconnect-gp" || action === "discover-gp-gateways") {
       lastError = ""
       pendingAction = action
-      lastMessage = (action === "launch" || action === "connect-forti" || action === "connect-forti-pass" || action === "launch-gp") ? "Connecting…" : "Disconnecting…"
+      lastMessage = action === "discover-gp-gateways"
+        ? "Detecting zones…"
+        : ((action === "launch" || action === "connect-forti" || action === "connect-forti-pass" || action === "launch-gp") ? "Connecting…" : "Disconnecting…")
     }
     importProcess.environment = {}
     var cmd = ["/usr/bin/python3", decodeURIComponent(Qt.resolvedUrl("profiles.py").toString().replace(/^file:\/\//, "")), action]
     if (path !== undefined) cmd.push(path)
-    if (extra !== undefined) cmd.push(extra)
+    if (Array.isArray(extra)) {
+      for (var i = 0; i < extra.length; i++) cmd.push(String(extra[i]))
+    } else if (extra !== undefined) {
+      cmd.push(extra)
+    }
     importProcess.command = cmd
     importProcess.running = true
     if (input !== undefined) {
@@ -493,6 +540,9 @@ Item {
         if (result.azure !== undefined) root.azureProfiles = result.azure
         if (result.forti !== undefined && result.fortiOk !== false) root.fortiProfiles = result.forti
         if (result.gp !== undefined) root.gpProfiles = result.gp
+        if (result.gpOptions !== undefined) root.gpOptions = result.gpOptions
+        if (result.gpGateways !== undefined) root.gpGateways = result.gpGateways
+        if (root.pendingAction === "discover-gp-gateways") root.pendingAction = ""
         if (result.passwordRequired) {
           root.fortiRequest = result.passwordRequired
           root.fortiRequestReason = result.reason || ""
@@ -539,6 +589,9 @@ Item {
         // so a CLI hiccup cannot blank existing profiles.
         if (result.forti !== undefined && result.fortiOk !== false) root.fortiProfiles = result.forti
         if (result.gp !== undefined) root.gpProfiles = result.gp
+        if (result.gpOptions !== undefined) root.gpOptions = result.gpOptions
+        if (result.gpGateways !== undefined) root.gpGateways = result.gpGateways
+        if (root.pendingAction === "discover-gp-gateways") root.pendingAction = ""
       } catch (e) { /* keep last known list; next refresh retries */ }
     }
   }
