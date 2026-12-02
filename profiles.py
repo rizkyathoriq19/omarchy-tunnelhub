@@ -1,4 +1,5 @@
 """Native import/launch bridge. Azure XML is never opened by this plugin."""
+from collections import deque
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ import secrets
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1833,9 +1835,132 @@ def disconnect():
 
 
 GP_STORE = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "airzy.vpn/gp-profiles.json"
+GP_OPTIONS_STORE = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "airzy.vpn/gp-options.json"
+GP_GATEWAYS_STORE = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "airzy.vpn/gp-gateways.json"
+GP_LOG_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "airzy.vpn-gp.log"
 GP_UNIT = "airzy-vpn-gp.service"
 GP_INTERFACE = "gp0"
+GP_LOG_MAX_LINES = 200
+GP_LOG_MAX_BYTES = 32768
+GP_GATEWAYS_MAX = 64
+GP_DEFAULT_OPTIONS = {"gateway": "", "hip": False, "noDtls": False, "forceDpd": 0}
 _GP_PORTAL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::[0-9]{1,5})?")
+_GP_GATEWAY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,127}")
+_GP_GW_LOG_RE = re.compile(
+    r"(?:Auto-gateway:\s*attempting gateway|Connecting to the (?:selected|only available) gateway:)\s+"
+    r"([A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,127}?)\s+\(([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::[0-9]{1,5})?)\)")
+_GP_GW_CHOICE_RE = re.compile(
+    r"^(?:[>*•▸›v^]\s+|\[\s*[xX ]\s*\]\s+)?([A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,127}?)\s+"
+    r"\(([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::[0-9]{1,5})?)\)$")
+_GP_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_GP_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_GP_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
+_GP_AUTH_HEADER_RE = re.compile(r"(?i)\b((?:proxy-)?authorization)\b[\"']?\s*[:=]\s*.*$")
+_GP_SECRET_FIELD_RE = re.compile(
+    r"(?i)\b(authcookie|prelogin[-_]cookie|portal[-_]userauthcookie|cookie|token|password|passwd|secret|authorization|set[-_]cookie)\b"
+    r"[\"']?(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;&]+)")
+_GP_XML_SECRET_RE = re.compile(
+    r"(<\s*(?:prelogin[-_]cookie|portal[-_]userauthcookie|authcookie|cookie|token|password|passwd|secret)\b[^>]*>)"
+    r"([^<]*)(<\s*/\s*[^>]+>)",
+    re.IGNORECASE)
+_GP_LOG_REASON_RE = re.compile(
+    r"(?i)(error|fail|disconnect|denied|refused|timeout|timed out|unable|cannot|cancell?ed|"
+    r"unauthori[sz]ed|expired|invalid|no route|not connected|closed|reject)")
+
+
+def gp_sanitize_log_line(line):
+    """Strip terminal noise and redact anything that looks like a credential."""
+    if isinstance(line, (bytes, bytearray, memoryview)):
+        line = bytes(line).decode("utf-8", "replace")
+    text = _GP_ANSI_RE.sub("", str(line))
+    text = _GP_CONTROL_RE.sub("", text).replace("\r", "").strip()
+    text = _GP_XML_SECRET_RE.sub(
+        lambda match: match.group(1) + ("[REDACTED]" if match.group(2).strip() else "") + match.group(3), text)
+    # Whole authorization values first: Basic credentials are not bearer tokens.
+    text = _GP_AUTH_HEADER_RE.sub(lambda match: match.group(1) + ": [REDACTED]", text)
+    # Bearer values next so an Authorization header cannot leak the token body.
+    text = _GP_BEARER_RE.sub(lambda match: match.group(1) + " [REDACTED]", text)
+    text = _GP_SECRET_FIELD_RE.sub(lambda match: match.group(1) + match.group(2) + "[REDACTED]", text)
+    return text
+
+
+def _gp_log_start(log_path=None):
+    """Open the GP log for truncating writes, refusing symlinks and fixing mode 0600."""
+    path = Path(log_path) if log_path is not None else GP_LOG_FILE
+    try:
+        if path.is_symlink():
+            return None
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+        os.fchmod(fd, 0o600)
+        return fd
+    except OSError:
+        return None
+
+
+def _gp_log_emit(fd, lines, line):
+    """Echo one sanitized line to stderr and keep the bounded log file in sync."""
+    text = gp_sanitize_log_line(line)[:4096]
+    if not text:
+        return
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    lines.append(text)
+    if fd is None:
+        return
+    try:
+        while len(lines) > GP_LOG_MAX_LINES:
+            lines.popleft()
+        encoded = ("\n".join(lines) + "\n").encode("utf-8", "replace")
+        while len(encoded) > GP_LOG_MAX_BYTES and len(lines) > 1:
+            lines.popleft()
+            encoded = ("\n".join(lines) + "\n").encode("utf-8", "replace")
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, encoded)
+    except OSError:
+        pass
+
+
+def _gp_log_read(path):
+    """Read a regular, non-symlink log file without following links or blocking on FIFOs."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return ""
+    except OSError:
+        os.close(fd)
+        return ""
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - (GP_LOG_MAX_BYTES + 4096)))
+            data = stream.read()
+    except OSError:
+        return ""
+    return data
+
+
+def gp_last_log_reason(log_path=None):
+    """Return the last sanitized error/disconnect line, or the last non-empty line."""
+    data = _gp_log_read(Path(log_path) if log_path is not None else GP_LOG_FILE)
+    if not data:
+        return ""
+    lines = [gp_sanitize_log_line(line) for line in data.splitlines()]
+    lines = [line for line in lines if line]
+    if not lines:
+        return ""
+    for line in reversed(lines):
+        if _GP_LOG_REASON_RE.search(line):
+            return line[:180]
+    return lines[-1][:180]
 
 
 def gp_normalize_portal(raw):
@@ -1874,6 +1999,244 @@ def gp_save(portals):
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
+
+
+def gp_options_normalize(gateway="", hip=False, noDtls=False, forceDpd=0):
+    """Validate per-portal connection options and return a fresh dict."""
+    if gateway is None:
+        gateway = ""
+    if not isinstance(gateway, str):
+        raise ValueError("GlobalProtect gateway must be text.")
+    gateway = gateway.strip()
+    if len(gateway) > 128 or (gateway and not _GP_GATEWAY_RE.fullmatch(gateway)):
+        raise ValueError("GlobalProtect gateway must be a plain hostname or address without a leading dash or shell characters.")
+    if not isinstance(hip, bool) or not isinstance(noDtls, bool):
+        raise ValueError("GlobalProtect HIP and DTLS options must be booleans.")
+    if isinstance(forceDpd, bool) or not isinstance(forceDpd, int) or (forceDpd != 0 and not 10 <= forceDpd <= 3600):
+        raise ValueError("GlobalProtect force-DPD must be 0 (off) or between 10 and 3600 seconds.")
+    return {"gateway": gateway, "hip": hip, "noDtls": noDtls, "forceDpd": forceDpd}
+
+
+def gp_bool_arg(value):
+    """Parse the true/false values the panel passes on argv."""
+    normalized = str(value).strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off", ""):
+        return False
+    raise ValueError("GlobalProtect options expect true or false.")
+
+
+def gp_options_load():
+    if GP_OPTIONS_STORE.is_symlink():
+        raise ValueError("Invalid GlobalProtect options registry; restore or remove the registry file.")
+    if not GP_OPTIONS_STORE.exists():
+        return {}
+    try:
+        data = json.loads(GP_OPTIONS_STORE.read_text())
+    except (OSError, ValueError):
+        raise ValueError("Invalid GlobalProtect options registry; restore or remove the registry file.")
+    if not isinstance(data, dict):
+        raise ValueError("Invalid GlobalProtect options registry; restore or remove the registry file.")
+    options = {}
+    for portal, entry in data.items():
+        if not isinstance(portal, str) or not _GP_PORTAL_RE.fullmatch(portal) or not isinstance(entry, dict):
+            raise ValueError("Invalid GlobalProtect options registry; restore or remove the registry file.")
+        options[portal] = gp_options_normalize(entry.get("gateway", ""), entry.get("hip", False),
+                                               entry.get("noDtls", False), entry.get("forceDpd", 0))
+    return options
+
+
+def gp_options_save(options):
+    if GP_OPTIONS_STORE.is_symlink():
+        raise ValueError("GlobalProtect options store is a symbolic link; refusing to write it.")
+    try:
+        GP_OPTIONS_STORE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, temp = tempfile.mkstemp(dir=GP_OPTIONS_STORE.parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as stream:
+                json.dump(options, stream, indent=2, sort_keys=True)
+            os.replace(temp, GP_OPTIONS_STORE)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+    except OSError as error:
+        raise ValueError("Could not write the GlobalProtect options store.") from error
+
+
+def gp_options_get(portal):
+    portal = gp_normalize_portal(portal)
+    return dict(GP_DEFAULT_OPTIONS, **gp_options_load().get(portal, {}))
+
+
+def gp_options_set(portal, gateway="", hip=False, noDtls=False, forceDpd=0):
+    portal = gp_normalize_portal(portal)
+    if portal not in gp_load():
+        raise ValueError("GlobalProtect portal is not registered. Add it first.")
+    entry = gp_options_normalize(gateway, hip, noDtls, forceDpd)
+    options = gp_options_load()
+    options[portal] = entry
+    gp_options_save(options)
+    return entry
+
+
+def gp_options_delete(portal):
+    options = gp_options_load()
+    if portal not in options:
+        return
+    options.pop(portal, None)
+    if not options:
+        try:
+            GP_OPTIONS_STORE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    gp_options_save(options)
+
+
+def gp_normalize_gateway_entry(entry):
+    if not isinstance(entry, dict):
+        raise ValueError("Invalid GlobalProtect gateway entry.")
+    name = str(entry.get("name", "") or "").strip()
+    address = str(entry.get("address", "") or "").strip()
+    if not name and address:
+        name = address
+    if not name or len(name) > 128 or not _GP_GATEWAY_RE.fullmatch(name):
+        raise ValueError("Invalid GlobalProtect gateway name.")
+    if address and (len(address) > 255 or not _GP_PORTAL_RE.fullmatch(address)):
+        raise ValueError("Invalid GlobalProtect gateway address.")
+    return {"name": name, "address": address}
+
+
+def gp_gateways_load():
+    if GP_GATEWAYS_STORE.is_symlink():
+        raise ValueError("Invalid GlobalProtect gateways registry; restore or remove the registry file.")
+    if not GP_GATEWAYS_STORE.exists():
+        return {}
+    try:
+        data = json.loads(GP_GATEWAYS_STORE.read_text())
+    except (OSError, ValueError):
+        raise ValueError("Invalid GlobalProtect gateways registry; restore or remove the registry file.")
+    if not isinstance(data, dict):
+        raise ValueError("Invalid GlobalProtect gateways registry; restore or remove the registry file.")
+    gateways = {}
+    for portal, items in data.items():
+        if not isinstance(portal, str) or not _GP_PORTAL_RE.fullmatch(portal) or not isinstance(items, list):
+            raise ValueError("Invalid GlobalProtect gateways registry; restore or remove the registry file.")
+        gateways[portal] = [gp_normalize_gateway_entry(item) for item in items[:GP_GATEWAYS_MAX]]
+    return gateways
+
+
+def gp_gateways_save(gateways):
+    if GP_GATEWAYS_STORE.is_symlink():
+        raise ValueError("GlobalProtect gateways store is a symbolic link; refusing to write it.")
+    try:
+        GP_GATEWAYS_STORE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, temp = tempfile.mkstemp(dir=GP_GATEWAYS_STORE.parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as stream:
+                json.dump(gateways, stream, indent=2, sort_keys=True)
+            os.replace(temp, GP_GATEWAYS_STORE)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+    except OSError as error:
+        raise ValueError("Could not write the GlobalProtect gateways store.") from error
+
+
+def gp_gateways_merge(portal, entries, replace=False):
+    portal = gp_normalize_portal(portal)
+    normalized = [gp_normalize_gateway_entry(item) for item in entries]
+    if not normalized:
+        return gp_gateways_load().get(portal, [])
+    store = gp_gateways_load()
+    merged = [] if replace else list(store.get(portal, []))
+    seen = {(item["name"], item["address"]) for item in merged}
+    for item in normalized:
+        key = (item["name"], item["address"])
+        if key not in seen and len(merged) < GP_GATEWAYS_MAX:
+            seen.add(key)
+            merged.append(item)
+    store[portal] = merged
+    gp_gateways_save(store)
+    return merged
+
+
+def gp_gateways_delete(portal):
+    try:
+        store = gp_gateways_load()
+    except ValueError:
+        return
+    if portal not in store:
+        return
+    store.pop(portal, None)
+    if not store:
+        try:
+            GP_GATEWAYS_STORE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    gp_gateways_save(store)
+
+
+def gp_parse_gateways_from_text(text):
+    """Extract GlobalProtect gateway {name, address} items from gpclient output."""
+    found = []
+    seen = set()
+    in_prompt = False
+
+    def add(name, address):
+        try:
+            entry = gp_normalize_gateway_entry({"name": name, "address": address})
+        except ValueError:
+            return
+        key = (entry["name"], entry["address"])
+        if key not in seen and len(found) < GP_GATEWAYS_MAX:
+            seen.add(key)
+            found.append(entry)
+
+    for raw_line in str(text or "").splitlines():
+        line = gp_sanitize_log_line(raw_line)
+        if not line:
+            continue
+        log_match = _GP_GW_LOG_RE.search(line)
+        if log_match:
+            add(log_match.group(1), log_match.group(2))
+            continue
+        if "Which gateway do you want to connect to?" in line:
+            in_prompt = True
+            continue
+        if in_prompt:
+            if line.startswith("[") and "to move" in line:
+                continue
+            choice_match = _GP_GW_CHOICE_RE.fullmatch(line)
+            if choice_match:
+                add(choice_match.group(1), choice_match.group(2))
+    return found
+
+
+def gp_connect_command(portal, options=None, interface=GP_INTERFACE):
+    """Build the gpclient argv from validated per-portal options."""
+    portal = gp_normalize_portal(portal)
+    values = options or {}
+    values = gp_options_normalize(values.get("gateway", ""), values.get("hip", False),
+                                  values.get("noDtls", False), values.get("forceDpd", 0))
+    command = [require("/usr/bin/sudo"), "-A", "--", require("gpclient"), "connect", "--browser=default"]
+    if values["gateway"]:
+        command += ["--gateway", values["gateway"]]
+    else:
+        command.append("--auto-gateway")
+    command += ["--interface", interface]
+    if values["hip"]:
+        command.append("--hip")
+    if values["noDtls"]:
+        command.append("--no-dtls")
+    if values["forceDpd"]:
+        command += ["--force-dpd", str(values["forceDpd"])]
+    command.append(portal)
+    return command
 
 
 def gp_register(portal):
@@ -1964,6 +2327,10 @@ def gp_operation_status():
         if failed:
             error = {"6": "GlobalProtect GUI prerequisites are missing. Check gpclient, sudo, and display."}.get(
                 code, "GlobalProtect connection failed or sudo/browser sign-in was cancelled.")
+            if code != "6":
+                reason = gp_last_log_reason()
+                if reason:
+                    error = f"GlobalProtect disconnected: {reason}"
         portal = gp_supervisor_portal(values.get("MainPID", "0")) if active_state in ("active", "activating", "deactivating") else ""
         return {"known": True, "running": active_state in ("active", "activating"),
                 "stopping": active_state == "deactivating", "portal": portal, "error": error}
@@ -2016,7 +2383,10 @@ def gp_remove(portal):
         raise ValueError("Disconnect GlobalProtect before removing a profile.")
     portals = [p for p in portals if p != portal]
     gp_save(portals)
-    return {"gp": portals, "message": f"GlobalProtect profile '{portal}' removed."}
+    gp_options_delete(portal)
+    gp_gateways_delete(portal)
+    return {"gp": portals, "gpOptions": gp_options_load(), "gpGateways": gp_gateways_load(),
+            "message": f"GlobalProtect profile '{portal}' removed."}
 
 
 def launch_gp(portal):
@@ -2030,8 +2400,7 @@ def launch_gp(portal):
     gp_control("reset-failed", check=False)
     args = [require("systemd-run"), "--user", "--quiet", "--unit=" + GP_UNIT,
             "--service-type=exec", "--expand-environment=no",
-            "--property=KillMode=mixed", "--property=TimeoutStopSec=30",
-            "--property=StandardOutput=null", "--property=StandardError=null"]
+            "--property=KillMode=mixed", "--property=TimeoutStopSec=30"]
     for key in ("HOME", "PATH", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
                 "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
                 "XDG_DATA_DIRS", "XDG_DATA_HOME", "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP",
@@ -2045,7 +2414,7 @@ def launch_gp(portal):
     return {"message": f"Connecting to GlobalProtect '{portal}'…"}
 
 
-def supervise_gp(command):
+def supervise_gp(command, log_path=None, portal=None):
     """Run root gpclient inside a PTY so SIGTERM delivers Ctrl+C without a second sudo prompt."""
     import fcntl
     import pty
@@ -2057,6 +2426,32 @@ def supervise_gp(command):
     def stop(signum, frame):
         nonlocal stopping
         stopping = True
+
+    log_fd = _gp_log_start(log_path)
+    log_lines = deque(maxlen=GP_LOG_MAX_LINES)
+    pending = bytearray()
+
+    def record_line(raw):
+        _gp_log_emit(log_fd, log_lines, raw)
+        if portal:
+            found = gp_parse_gateways_from_text(bytes(raw).decode("utf-8", "replace"))
+            if found:
+                try:
+                    gp_gateways_merge(portal, found)
+                except ValueError:
+                    pass
+
+    def drain(final=False):
+        while b"\n" in pending:
+            raw, _, rest = pending.partition(b"\n")
+            pending[:] = rest
+            record_line(raw)
+        if len(pending) > 8192:
+            record_line(bytes(pending))
+            pending.clear()
+        if final and pending:
+            record_line(bytes(pending))
+            pending.clear()
 
     previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     master, slave = pty.openpty()
@@ -2087,15 +2482,39 @@ def supervise_gp(command):
                 try:
                     ready, _, _ = select.select([master], [], [], 0.2)
                     if ready:
-                        if not os.read(master, 4096):
+                        chunk = os.read(master, 4096)
+                        if not chunk:
                             break
+                        pending.extend(chunk)
+                        drain()
+                except OSError:
+                    break
+            # Drain whatever gpclient wrote just before exiting; the PTY keeps
+            # it readable even after the child is gone.
+            while True:
+                try:
+                    ready, _, _ = select.select([master], [], [], 0)
+                    if not ready:
+                        break
+                    chunk = os.read(master, 4096)
+                    if not chunk:
+                        break
+                    pending.extend(chunk)
+                    drain()
                 except OSError:
                     break
             code = child.wait()
+            drain(final=True)
             if stopping:
                 return 0
             return code if code >= 0 else 1
     finally:
+        drain(final=True)
+        if log_fd is not None:
+            try:
+                os.close(log_fd)
+            except OSError:
+                pass
         if slave >= 0:
             try:
                 os.close(slave)
@@ -2112,13 +2531,151 @@ def supervise_gp(command):
 def run_gp_connection(portal):
     if portal not in gp_load():
         raise ValueError("GlobalProtect portal is not registered.")
+    return supervise_gp(gp_connect_command(portal, gp_options_get(portal)), portal=portal)
+
+
+def discover_gp_gateways(portal, timeout=90):
+    """Authenticate to the GP portal without --auto-gateway, harvest all zones, and exit cleanly."""
+    import fcntl
+    import pty
+    import select
+    import struct
+    import termios
+
+    portal = gp_normalize_portal(portal)
+    if portal not in gp_load():
+        raise ValueError("GlobalProtect portal is not registered. Add it first.")
+    require("gpclient")
+    gui_environment()
+    current = gp_status()
+    if current["running"] or current["stopping"] or current["connected"]:
+        raise ValueError("Disconnect GlobalProtect before detecting zones.")
+
     command = [
         require("/usr/bin/sudo"), "-A", "--",
-        require("gpclient"), "connect",
-        "--browser=default", "--auto-gateway",
-        "--interface", GP_INTERFACE, portal,
+        require("gpclient"), "connect", "--browser=default", portal,
     ]
-    return supervise_gp(command)
+    master, slave = pty.openpty()
+    child = None
+    captured = bytearray()
+    found = []
+    seen = set()
+
+    def collect(text):
+        added = 0
+        for item in gp_parse_gateways_from_text(text):
+            key = (item["name"], item["address"])
+            if key not in seen and len(found) < GP_GATEWAYS_MAX:
+                seen.add(key)
+                found.append(item)
+                added += 1
+        return added
+
+    try:
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
+        except OSError:
+            pass
+
+        def _set_ctty():
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        with Lease() as capability:
+            env = gui_environment()
+            env["AIRZY_VPN_PERMISSION"] = capability
+            child = subprocess.Popen(
+                command, env=env, stdin=slave, stdout=slave, stderr=slave,
+                start_new_session=True, preexec_fn=_set_ctty, close_fds=True,
+            )
+            os.close(slave)
+            slave = -1
+
+            deadline = time.monotonic() + timeout
+            prompt_seen = False
+            scroll_steps = 0
+            idle_scrolls = 0
+            sent_cancel = False
+
+            while time.monotonic() < deadline:
+                if child.poll() is not None:
+                    break
+                wait = 0.15 if prompt_seen else 0.25
+                try:
+                    ready, _, _ = select.select([master], [], [], wait)
+                except OSError:
+                    break
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    captured.extend(chunk)
+                    text = captured.decode("utf-8", "replace")
+                    added = collect(text)
+                    if "Connecting to the only available gateway:" in text:
+                        try:
+                            os.write(master, b"\x03")
+                        except OSError:
+                            pass
+                        sent_cancel = True
+                        break
+                    if "Which gateway do you want to connect to?" in text:
+                        prompt_seen = True
+                        if added:
+                            idle_scrolls = 0
+                elif prompt_seen:
+                    # Page down through inquire::Select if there are more than 7 gateways.
+                    if scroll_steps < 20 and idle_scrolls < 2:
+                        try:
+                            os.write(master, b"\x1b[B")
+                        except OSError:
+                            break
+                        scroll_steps += 1
+                        idle_scrolls += 1
+                    else:
+                        try:
+                            os.write(master, b"\x03")
+                        except OSError:
+                            pass
+                        sent_cancel = True
+                        break
+
+            if not sent_cancel and child.poll() is None:
+                try:
+                    os.write(master, b"\x03")
+                except OSError:
+                    pass
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+            collect(captured.decode("utf-8", "replace"))
+    finally:
+        if slave >= 0:
+            try:
+                os.close(slave)
+            except OSError:
+                pass
+        try:
+            os.close(master)
+        except OSError:
+            pass
+
+    if not found:
+        raise ValueError("Could not detect GlobalProtect zones. Complete sudo/browser sign-in and retry.")
+    merged = gp_gateways_merge(portal, found, replace=True)
+    return {
+        "gpOptions": gp_options_load(),
+        "gpGateways": gp_gateways_load(),
+        "gateways": merged,
+        "message": f"Detected {len(merged)} GlobalProtect zone(s) for '{portal}'.",
+    }
 
 
 def disconnect_gp():
@@ -2157,6 +2714,14 @@ def main():
         return disconnect_gp()
     if action == "remove-gp":
         return gp_remove(sys.argv[2])
+    if action == "set-gp-options":
+        portal = gp_normalize_portal(sys.argv[2])
+        gp_options_set(portal, sys.argv[3], gp_bool_arg(sys.argv[4]),
+                       gp_bool_arg(sys.argv[5]), int(sys.argv[6] or 0))
+        return {"gpOptions": gp_options_load(),
+                "message": f"GlobalProtect options saved for '{portal}'."}
+    if action == "discover-gp-gateways":
+        return discover_gp_gateways(sys.argv[2])
     if action == "bg-connect-forti":
         forti_connect_pty(sys.argv[2], read_forti_password_from_stdin(), store=False)
         return {"done": True}
@@ -2186,7 +2751,8 @@ def main():
     if action == "connect-forti-pass":
         return forti_connect_with_password(sys.argv[2], read_forti_password_from_stdin())
     if action == "list":
-        return {**forti_profile_payload(), "azure": load(), "gp": gp_load()}
+        return {**forti_profile_payload(), "azure": load(), "gp": gp_load(),
+                "gpOptions": gp_options_load(), "gpGateways": gp_gateways_load()}
     if action == "nm-types":
         return nm_vpn_types()
     if action == "secret-status":
